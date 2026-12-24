@@ -182,7 +182,7 @@ class DualLinkApp:
         self.history.clear()
         self.reset_tuner()
         self.state.config(text="Connecting…")
-        self.status.config(text="Check the terminal for the sudo prompt.")
+        self.status.config(text="Waiting for administrator authentication.")
         self.task("start", lambda: session.start(choices, weight))
 
     def stop(self, reason=""):
@@ -204,7 +204,7 @@ class DualLinkApp:
     def close(self):
         self.closing = True
         if self.busy:
-            self.status.config(text="Waiting to close. Complete any terminal prompt.")
+            self.status.config(text="Waiting for authentication to finish.")
         elif self.session is not None:
             self.stop()
         else:

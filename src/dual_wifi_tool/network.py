@@ -55,7 +55,7 @@ class Session:
                 raise RuntimeError("Enter the Wi-Fi password for " + name)
         self.proc = sp.Popen(
             [
-                "sudo", "--", "/usr/bin/python3", "-I", "-S",
+                "pkexec", "--disable-internal-agent", "/usr/bin/python3", "-I", "-S",
                 str(Path(__file__).resolve().with_name("privileged.py"))
             ],
                              stdin=sp.PIPE, stdout=sp.PIPE, text=True)
