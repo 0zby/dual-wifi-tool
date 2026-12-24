@@ -74,6 +74,12 @@ class DualLinkApp:
         label(header, "DualLink", 21, navy, True).pack(side="left")
         self.state = label(header, "Ready", 11, muted, True)
         self.state.pack(side="right", padx=10)
+        self.connect_btn = ttk.Button(
+            header,
+            text="Connect",
+            style="Start.TButton"
+        )
+        self.connect_btn.pack(side="right", padx=5)
         self.scan_btn = ttk.Button(header, text="Scan Wi-Fi")
         self.scan_btn.pack(side="right")
         cards = row(main)
@@ -128,7 +134,11 @@ class DualLinkApp:
         self.display()
         self.toggle.config(command=self.reset_tuner)
         self.scan_btn.config(command=self.rescan)
-        self.action.config(command=self.click)
+        self.connect_btn.config(command=self.click)
+        self.action.config(
+            command=self.toggle_balancing,
+            state="disabled"
+        )
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def display(self, *_):
@@ -144,6 +154,7 @@ class DualLinkApp:
         self.busy = True
         self.action.config(state="disabled")
         self.scan_btn.config(state="disabled")
+        self.connect_btn.config(state="disabled")
 
         def worker():
             try:
@@ -167,6 +178,21 @@ class DualLinkApp:
         else:
             self.stop()
 
+
+    def toggle_balancing(self):
+        if self.busy or self.closing or self.session is None:
+            return
+
+        session = self.session
+
+        if self.applied is None:
+            self.applied = self.weight.get()
+            self.reset_tuner()
+            self.task("enable", lambda: session.enable_balancing(self.applied))
+        else:
+            self.task("disable", session.disable_balancing)
+
+
     def start(self):
         choices = [tuple(x.get() for x in widgets) for widgets in self.fields]
         if not all(c[0] for c in choices) or choices[0][0] == choices[1][0]:
@@ -177,13 +203,13 @@ class DualLinkApp:
             for widget in (name, pw, mode):
                 widget.config(state="disabled")
         session = self.session = Session()
-        weight = self.applied = self.weight.get()
+        self.applied = None
         self.highest = self.ticks = 0
         self.history.clear()
         self.reset_tuner()
         self.state.config(text="Connecting…")
         self.status.config(text="Waiting for administrator authentication.")
-        self.task("start", lambda: session.start(choices, weight))
+        self.task("start", lambda: session.connect(choices))
 
     def stop(self, reason=""):
         session = self.session
@@ -237,6 +263,7 @@ class DualLinkApp:
             error = error or result
             self.state.config(text="Check settings" if error else "Stopped")
             self.action.config(text="Start balancing")
+            self.connect_btn.config(text="Connect")
             for name, pw, mode in self.fields:
                 name.config(state="normal")
                 pw.config(state="normal")
@@ -253,17 +280,32 @@ class DualLinkApp:
                     box.set(current[i])
             self.status.config(text="Choose networks or keep the connected pair.")
             self.state.config(text="  +  ".join(filter(None, current))[:36] or "Ready")
-        elif kind in ("start", "apply"):
+        elif kind == "start":
+            self.state.config(text="Connected")
+            self.status.config(text="Both networks connected. Balancing disabled.")
+            self.connect_btn.config(text="Disconnect")
+
+        elif kind in ("enable", "apply"):
             self.state.config(text="Balancing")
-            self.status.config(text=f"Active IPv4 split  {self.applied}% / {100-self.applied}%   •   RTT to 1.1.1.1")
-            self.action.config(text="Stop & restore")
+            self.status.config(
+                text=f"Active IPv4 split  {self.applied}% / {100 - self.applied}%"
+            )
+            self.action.config(text="Stop balancing")
+
+        elif kind == "disable":
+            self.applied = None
+            self.state.config(text="Connected")
+            self.status.config(text="Balancing disabled. Both networks connected.")
+            self.action.config(text="Start balancing")
+
         if error:
             self.status.config(text="Check settings and try again.")
             messagebox.showerror("DualLink", error, parent=self.root)
         if self.closing:
             self.close()
             return
-        self.action.config(state="normal")
+        self.connect_btn.config(state="normal")
+        self.action.config(state="normal" if self.session else "disabled")
         self.scan_btn.config(state="disabled" if self.session else "normal")
 
     def draw(self):

@@ -35,6 +35,7 @@ class Session:
         self.proc = None
         self.profiles = []
         self.previous = {}
+        self.balancing_enabled = False
 
     def ask(self, cmd=None):
         p = self.proc
@@ -50,6 +51,10 @@ class Session:
         return msg
 
     def start(self, selections, weight):
+        self.connect(selections)
+        self.enable_balancing(weight)
+
+    def connect(self, selections):
         for dev, (name, password, mode) in zip(DEVS, selections):
             if mode != "Open" and not password and ssid(dev) != name:
                 raise RuntimeError("Enter the Wi-Fi password for " + name)
@@ -91,7 +96,27 @@ class Session:
             if all(gateways(routes())):
                 break
             time.sleep(.4)
-        self.ask(weight)
+        else:
+            raise RuntimeError("Timed out waiting for both IPv4 gateways.")
+
+
+    def enable_balancing(self, weight=50):
+        return self.set_weight(weight)
+
+
+    def set_weight(self, weight):
+        if type(weight) is not int or not 0 <= weight <= 100:
+            raise ValueError("Weight must be an integer from 0 to 100.")
+        return self.ask(weight)
+
+
+    def disable_balancing(self):
+        return self.ask("disable")
+
+
+    def disconnect(self):
+        return self.stop()
+
 
     def stop(self):
         errors = []

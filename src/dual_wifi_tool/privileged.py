@@ -28,6 +28,18 @@ def privileged():
         except Exception as e:
             errors.append(str(e))
 
+
+    def disable():
+        nonlocal installed, old, expected
+        try:
+            if installed:
+                run("ip", "-4", "route", "del", *TAG)
+                installed = False
+        finally:
+            if old is not None and old != "1" and POLICY.read_text().strip() == "1":
+                POLICY.write_text(old + "\n")
+            old = expected = None
+
     try:
         phy = Path("/sys/class/net") / A / "phy80211"
         if not phy.exists():
@@ -42,6 +54,12 @@ def privileged():
             cmd = line.strip()
             if cmd == "stop":
                 break
+
+            if cmd == "disable":
+                disable()
+                reply("ok")
+                continue
+
             rows = routes()
             gws = gateways(rows)
             if not all(gws) or gws[0] == gws[1] or (expected and expected != gws):
@@ -68,13 +86,7 @@ def privileged():
     except Exception as e:
         errors.append(str(e))
     finally:
-        if installed:
-            cleanup(lambda: run("ip", "-4", "route", "del", *TAG))
-        if old is not None and old != "1":
-            def reset():
-                if POLICY.read_text().strip() == "1":
-                    POLICY.write_text(old + "\n")
-            cleanup(reset)
+        cleanup(disable)
         if made:
             cleanup(lambda: run("iw", "dev", B, "del"))
         reply(" | ".join(errors) or "stopped")
