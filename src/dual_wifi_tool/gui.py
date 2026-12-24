@@ -11,6 +11,7 @@ from tkinter import messagebox, ttk
 from .network import Session, counters, latency, scan
 from .privileged import DEVS
 from .tuner import Tuner
+from .bandwidth import BandwidthTest
 
 
 class DualLinkApp:
@@ -40,6 +41,7 @@ class DualLinkApp:
         self.configure_style()
         self.build_ui()
         self.bind_events()
+        self.bandwidth_test = BandwidthTest()
 
     def configure_style(self):
         self.colors = ("#2164d7", "#00836c", "#142940")
@@ -103,6 +105,11 @@ class DualLinkApp:
             self.fields.append((name, password, mode))
             self.stats.append(stat)
         summary = row(main)
+        self.test_btn = ttk.Button(
+            summary,
+            text="Test bandwidth"
+        )
+        self.test_btn.pack(side="right", padx=5)
         self.total = label(summary, "0.0 Mbps", 19, navy, True)
         self.total.pack(side="left")
         self.peak = label(summary, "Peak  0.0 Mbps", 10, muted)
@@ -140,6 +147,7 @@ class DualLinkApp:
             state="disabled"
         )
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.test_btn.config(command=self.toggle_bandwidth_test)
 
     def display(self, *_):
         w = self.weight.get()
@@ -177,6 +185,15 @@ class DualLinkApp:
             self.start()
         else:
             self.stop()
+
+
+    def toggle_bandwidth_test(self):
+        if self.bandwidth_test.running():
+            self.bandwidth_test.cancel()
+            self.test_btn.config(text="Test bandwidth")
+        else:
+            self.bandwidth_test.start()
+            self.test_btn.config(text="Cancel test")
 
 
     def toggle_balancing(self):
@@ -229,6 +246,7 @@ class DualLinkApp:
 
     def close(self):
         self.closing = True
+        self.bandwidth_test.cancel()
         if self.busy:
             self.status.config(text="Waiting for authentication to finish.")
         elif self.session is not None:
@@ -349,6 +367,8 @@ class DualLinkApp:
         self.draw()
         if not self.busy and not self.closing:
             self.update_balance(speed)
+        if not self.bandwidth_test.running():
+            self.test_btn.config(text="Test bandwidth")
         self.root.after(1000, self.tick)
 
     def update_balance(self, speed):
