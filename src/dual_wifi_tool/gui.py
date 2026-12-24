@@ -1,0 +1,292 @@
+import fcntl
+import sys
+import queue
+import signal
+import threading
+import time
+import tkinter as tk
+
+from collections import deque
+from tkinter import ttk, messagebox
+
+from .network import Session, scan, counters, latency
+from .privileged import DEVS
+from .tuner import Tuner
+
+def gui():
+
+    # Prevent a second copy from interfering with the active session.
+    lock = open(__file__, "rb")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("DualLink is already open.")
+    root = tk.Tk()
+    root.title("DualLink  •  BE200")
+    navy, muted, blue, green = "#142940", "#52657b", "#2164d7", "#00836c"
+    paper = "#f2f5fa"
+    root.configure(bg=paper)
+    root.minsize(720, 590)
+    style = ttk.Style()
+    style.theme_use("clam")
+    style.configure("TButton", padding=8)
+    style.configure("Start.TButton", background=blue, foreground="white")
+    style.map("Start.TButton", background=[("active", "#194fae"), ("disabled", muted)])
+    style.configure("TCheckbutton", background=paper)
+    style.configure("TScale", background=paper)
+
+    def row(parent, bg=paper):
+        f = tk.Frame(parent, bg=bg)
+        f.pack(fill="x", pady=5)
+        return f
+
+    def label(parent, text, size=10, color=navy, bold=False, **opts):
+        return tk.Label(parent, text=text, bg=parent["bg"], fg=color, anchor="w",
+                        font=("Sans", size, "bold" if bold else "normal"), **opts)
+
+    main = tk.Frame(root, bg=paper, padx=20, pady=12)
+    main.pack(fill="both", expand=True)
+    header = row(main)
+    label(header, "DualLink", 21, navy, True).pack(side="left")
+    state = label(header, "Ready", 11, muted, True)
+    state.pack(side="right", padx=10)
+    scan_btn = ttk.Button(header, text="Scan Wi-Fi")
+    scan_btn.pack(side="right")
+    cards = row(main)
+    fields, stats, rtts = [], [], ["—", "—"]
+    for i, (dev, color) in enumerate(zip(DEVS, (blue, green))):
+        card = tk.Frame(cards, bg="white", padx=12, pady=10)
+        card.grid(row=0, column=i, sticky="nsew", padx=(0, 5) if not i else (5, 0))
+        cards.columnconfigure(i, weight=1, uniform="cards")
+        label(card, f"●  Wi-Fi {i+1}    /    {dev}", 11, color, True).pack(fill="x")
+        name = ttk.Combobox(card, width=23)
+        name.pack(fill="x", pady=6)
+        line = row(card, "white")
+        mode = ttk.Combobox(line, values=("WPA2", "WPA3", "Open"), width=7, state="readonly")
+        mode.current(0)
+        mode.pack(side="left", padx=(0, 6))
+        password = ttk.Entry(line, show="•", width=14)
+        password.pack(side="left", fill="x", expand=True)
+        label(card, "Password above • leave blank if connected", 9, muted).pack(fill="x")
+        stat = label(card, "Waiting for traffic", 10, color, True)
+        stat.pack(fill="x", pady=(9, 0))
+        fields.append((name, password, mode))
+        stats.append(stat)
+    summary = row(main)
+    total = label(summary, "0.0 Mbps", 19, navy, True)
+    total.pack(side="left")
+    peak = label(summary, "Peak  0.0 Mbps", 10, muted)
+    peak.pack(side="right")
+    graph = tk.Canvas(main, bg="white", height=130, highlightthickness=0)
+    graph.pack(fill="both", expand=True)
+    label(main, "Download over 60 seconds    •    Dark line shows combined traffic", 9, muted).pack(fill="x")
+    controls = row(main)
+    ratio = label(controls, "", 11, navy, True)
+    ratio.pack(side="left")
+    auto = tk.BooleanVar()
+    toggle = ttk.Checkbutton(controls, text="Auto-tune during downloads", variable=auto)
+    toggle.pack(side="right")
+    weight = tk.IntVar(value=50)
+    slider = tk.Scale(main, from_=0, to=100, resolution=5, orient="horizontal",
+                      variable=weight, showvalue=False, bg=paper, troughcolor="#d6e1f0",
+                      highlightthickness=0, bd=0, activebackground=blue)
+    slider.pack(fill="x")
+    foot = row(main)
+    action = ttk.Button(foot, text="Start balancing", style="Start.TButton")
+    action.pack(side="right", padx=(10, 0))
+    status = label(foot, "Select two networks.", 10, muted, wraplength=470, justify="left")
+    status.pack(side="left")
+    label(main, "IPv4 flow weights   •   Mobile data may be used   •   Stop restores previous routing",
+          9, muted).pack(fill="x")
+
+    events = queue.Queue()
+    session = None
+    busy = closing = False
+    history = deque(maxlen=60)
+    previous = [None, None]
+    last = time.monotonic()
+    highest = ticks = 0
+    tuner = Tuner()
+    applied = None
+
+    def display(*_):
+        w = weight.get()
+        ratio.config(text=f"Wi-Fi 1   {w}%      /      Wi-Fi 2   {100-w}%")
+    weight.trace_add("write", display)
+    display()
+
+    def reset_tuner():
+        nonlocal tuner
+        tuner = Tuner()
+        slider.config(state="disabled" if auto.get() else "normal")
+    toggle.config(command=reset_tuner)
+
+    def task(kind, fn):
+        nonlocal busy
+        busy = True
+        action.config(state="disabled")
+        scan_btn.config(state="disabled")
+
+        def worker():
+            try:
+                events.put((kind, fn(), ""))
+            except Exception as exc:
+                events.put((kind, None, str(exc)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def rescan():
+        status.config(text="Looking for nearby networks…")
+        task("scan", scan)
+    scan_btn.config(command=rescan)
+
+    def stop(reason=""):
+        state.config(text="Restoring…")
+        status.config(text="Removing temporary settings…")
+        task("stop", lambda: " | ".join(filter(None, (reason, session.stop()))))
+
+    def click():
+        nonlocal session, applied, highest
+        if session:
+            stop()
+            return
+        choices = [tuple(x.get() for x in widgets) for widgets in fields]
+        if not all(c[0] for c in choices) or choices[0][0] == choices[1][0]:
+            status.config(text="Choose two different Wi-Fi networks.")
+            return
+        for name, pw, mode in fields:
+            pw.delete(0, "end")
+            for widget in (name, pw, mode):
+                widget.config(state="disabled")
+        session = Session()
+        applied = weight.get()
+        highest = 0
+        history.clear()
+        reset_tuner()
+        state.config(text="Connecting…")
+        status.config(text="Check the terminal for the sudo prompt.")
+        task("start", lambda: session.start(choices, applied))
+    action.config(command=click)
+
+    def close(*_):
+        nonlocal closing
+        closing = True
+        if busy:
+            status.config(text="Waiting to close. Complete any terminal prompt.")
+        elif session:
+            stop()
+        else:
+            root.destroy()
+    root.protocol("WM_DELETE_WINDOW", close)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: events.put(("exit", None, "")))
+
+    def poll():
+        nonlocal busy, session, applied
+        try:
+            kind, result, err = events.get_nowait()
+        except queue.Empty:
+            root.after(100, poll)
+            return
+        if kind == "exit":
+            root.after(100, poll)
+            close()
+            return
+        if kind == "ping":
+            rtts[:] = result or ["—", "—"]
+            root.after(100, poll)
+            return
+        busy = False
+        if kind == "stop":
+            session = applied = None
+            err = err or result
+            state.config(text="Check settings" if err else "Stopped")
+            action.config(text="Start balancing")
+            for name, pw, mode in fields:
+                name.config(state="normal")
+                pw.config(state="normal")
+                mode.config(state="readonly")
+            status.config(text="Stopped. Previous routing restored." if not err else "Check terminal or reconnect.")
+        elif err and session:
+            stop(err)
+            root.after(100, poll)
+            return
+        elif kind == "scan" and not err:
+            current, names = result
+            for i, (box, _, _) in enumerate(fields):
+                box.config(values=names)
+                if current[i]:
+                    box.set(current[i])
+            status.config(text="Choose networks or keep the connected pair.")
+            state.config(text="  +  ".join(filter(None, current))[:36] or "Ready")
+        elif kind in ("start", "apply"):
+            state.config(text="Balancing")
+            status.config(text=f"Active IPv4 split  {applied}% / {100-applied}%   •   RTT to 1.1.1.1")
+            action.config(text="Stop & restore")
+        if err:
+            messagebox.showerror("DualLink", err, parent=root)
+            status.config(text="Check settings and try again.")
+        if closing:
+            if session:
+                stop()
+            else:
+                root.destroy()
+                return
+        if not busy:
+            action.config(state="normal")
+            scan_btn.config(state="disabled" if session else "normal")
+        root.after(100, poll)
+
+    def draw():
+        graph.delete("all")
+        width, height = graph.winfo_width(), graph.winfo_height()
+        cap = max(10, max(s[2] for s in history)*1.1)
+        for k in range(1, 4):
+            y = height*k/4
+            graph.create_line(0, y, width, y, fill="#e6edf6")
+        for i, color in enumerate((blue, green, navy)):
+            points = [(width-4-(len(history)-1-j)*(width-8)/59,
+                       height-5-s[i]*(height-10)/cap) for j, s in enumerate(history)]
+            if len(points) >= 2:
+                graph.create_line(*points, fill=color, width=2 if i < 2 else 3)
+
+    def tick():
+        nonlocal last, highest, ticks, applied
+        now = time.monotonic()
+        elapsed = max(.01, now-last)
+        last = now
+        ticks += 1
+        speeds = []
+        for i, dev in enumerate(DEVS):
+            new = counters(dev)
+            old = previous[i]
+            previous[i] = new
+            down, up = ([max(0, a-b)*8e-6/elapsed for a, b in zip(new, old)]
+                        if new and old else (0., 0.))
+            speeds.append(down)
+            stats[i].config(text=(f"↓ {down:.1f}   ↑ {up:.1f} Mbps    {rtts[i]}"
+                                  if new else "Interface inactive"))
+        speed = sum(speeds)
+        history.append((*speeds, speed))
+        highest = max(highest, speed)
+        total.config(text=f"{speed:.1f} Mbps    /    {speed/8:.2f} MB/s")
+        peak.config(text=f"Peak   {highest:.1f} Mbps")
+        draw()
+        if session and not busy and not closing:
+            if ticks % 5 == 0:
+                threading.Thread(target=lambda: events.put(("ping", [latency(d) for d in DEVS], "")),
+                                 daemon=True).start()
+            if auto.get():
+                candidate = tuner.sample(speed, applied)
+                if candidate is not None:
+                    weight.set(candidate)
+            if weight.get() != applied:
+                applied = weight.get()
+                task("apply", lambda: session.ask(applied))
+            elif ticks % 5 == 0:
+                task("check", lambda: session.ask("check"))
+        root.after(1000, tick)
+
+    rescan()
+    root.after(100, poll)
+    root.after(250, tick)
+    root.mainloop()
