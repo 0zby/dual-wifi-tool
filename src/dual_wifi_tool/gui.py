@@ -188,13 +188,30 @@ class DualLinkApp:
 
 
     def toggle_bandwidth_test(self):
-        if self.bandwidth_test.running():
-            self.bandwidth_test.cancel()
-            self.test_btn.config(text="Test bandwidth")
-        else:
-            self.bandwidth_test.start()
-            self.test_btn.config(text="Cancel test")
+        test = self.bandwidth_test
+        if test.running():
+            test.cancel()
+        elif test.proc is None and not self.closing:
+            try:
+                test.start()
+            except OSError as exc:
+                messagebox.showerror("Bandwidth test", str(exc), parent=self.root)
+        self.refresh_test_button()
 
+    def refresh_test_button(self):
+        test = self.bandwidth_test
+        error = test.finish()
+        seconds = test.remaining()
+        if self.closing or (test.cancelled and test.running()):
+            self.test_btn.config(text="Stopping…", state="disabled")
+        elif seconds:
+            self.test_btn.config(text=f"Retry in {seconds}s", state="disabled")
+        elif test.running():
+            self.test_btn.config(text="Cancel test", state="normal")
+        else:
+            self.test_btn.config(text="Test bandwidth", state="normal")
+        if error and not self.closing:
+            messagebox.showwarning("Bandwidth test", error, parent=self.root)
 
     def toggle_balancing(self):
         if self.busy or self.closing or self.session is None:
@@ -367,8 +384,7 @@ class DualLinkApp:
         self.draw()
         if not self.busy and not self.closing:
             self.update_balance(speed)
-        if not self.bandwidth_test.running():
-            self.test_btn.config(text="Test bandwidth")
+        self.refresh_test_button()
         self.root.after(1000, self.tick)
 
     def update_balance(self, speed):
